@@ -1,7 +1,7 @@
 schema_version = "1.0.0"
 
 id = "siemen_lens_blender_autotrack"
-version = "5.1.2"
+version = "5.5.0"
 
 name = "AutoTrack"
 tagline = "Automatic 3D Tracking and Solving"
