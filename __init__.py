@@ -3,7 +3,7 @@
 bl_info = {
     "name": "AutoTrack",
     "author": "Siemen Lens",
-    "version": (5, 1, 2),  # on publish : don't forget to update version in about menu too
+    "version": (5, 5, 0),  # on publish : don't forget to update version in about menu too
     "blender": (4, 0, 0),
     "location": "Movie Clip Editor > Sidebar > AutoTrack Tab",
     "description": "Automatically track imported footage with optimized solving logic.",
@@ -436,8 +436,139 @@ class Runtracking(bpy.types.Operator):
     bpy.types.Scene.at_about = bpy.props.BoolProperty(default=False)
     bpy.types.Scene.at_processed_clips = bpy.props.StringProperty(default="")
 
+    class _AutoTrackCancelled(BaseException):
+        pass
+
+    _timer = None
+    _gen = None
+    _window = None
+    _area = None
+    _begin_time = 0.0
+
+    def _cleanup(self, context):
+        wm = context.window_manager
+        if self._timer is not None:
+            try:
+                wm.event_timer_remove(self._timer)
+            except Exception:
+                pass
+            self._timer = None
+        if self._window is not None:
+            try:
+                self._window.cursor_set('DEFAULT')
+            except Exception:
+                pass
+            self._window = None
+        self._area = None
+        self._gen = None
+
+    def _update_ui(self, scene):
+        if scene.at_progress > 0:
+            time_elapsed = time.time() - self._begin_time
+            remaining_time = (time_elapsed / scene.at_progress) * (100 - scene.at_progress)
+        else:
+            remaining_time = 0
+        mins, secs = divmod(int(remaining_time), 60)
+        scene.at_remainingtime = f"Time Remaining: {mins:02d}:{secs:02d}"
+        if self._area is not None:
+            try:
+                self._area.tag_redraw()
+            except Exception:
+                pass
+
+    def modal(self, context, event):
+        if event.type == 'ESC' and event.value == 'PRESS':
+            scene = context.scene
+            scene.at_is_running = False
+            scene.at_is_solving = False
+            scene.at_is_finished = False
+            scene.finishing_up = False
+            scene.at_progress = 0
+            scene.at_warning = ""
+            scene.at_status_message = "Tracking cancelled."
+            scene.at_result_message = "Tracking cancelled by user."
+            if self._area and self._area.spaces.active:
+                try:
+                    self._area.spaces.active.show_disabled = False
+                except Exception:
+                    pass
+            if self._gen is not None:
+                try:
+                    self._gen.close()
+                except Exception:
+                    pass
+            self._update_ui(scene)
+            self._cleanup(context)
+            self.report({'WARNING'}, "AutoTrack cancelled by user.")
+            return {'CANCELLED'}
+
+        # Lock all user input while tracking is running
+        if event.type != 'TIMER':
+            return {'RUNNING_MODAL'}
+
+        if self._gen is None:
+            self._cleanup(context)
+            return {'CANCELLED'}
+
+        scene = context.scene
+        try:
+            with context.temp_override(window=self._window, area=self._area):
+                next(self._gen)
+            self._update_ui(scene)
+            return {'RUNNING_MODAL'}
+        except Runtracking._AutoTrackCancelled:
+            self._update_ui(scene)
+            self._cleanup(context)
+            return {'CANCELLED'}
+        except StopIteration as stop:
+            result = stop.value
+            self._update_ui(scene)
+            self._cleanup(context)
+            if result == {'CANCELLED'}:
+                return {'CANCELLED'}
+            return {'FINISHED'}
+        except Exception as e:
+            self.report({'ERROR'}, f"AutoTrack failed! {e}")
+            scene.at_result_message = "Tracking failed to complete."
+            scene.at_is_running = False
+            scene.at_is_solving = False
+            scene.at_is_finished = True
+            self._cleanup(context)
+            return {'CANCELLED'}
+
     def execute(self, context):
-        # function definitions
+        scene = context.scene
+        if scene.at_is_running:
+            self.report({'WARNING'}, "AutoTrack is already running.")
+            return {'CANCELLED'}
+
+        clip = context.edit_movieclip
+        area = context.area
+        if not clip:
+            self.report({'WARNING'}, "No video clip is selected")
+            return {'CANCELLED'}
+        if not area or area.type != 'CLIP_EDITOR':
+            self.report({'WARNING'}, "AutoTrack must be started from a Movie Clip Editor.")
+            return {'CANCELLED'}
+
+        if scene.frame_step != 1:
+            self.report({'ERROR'}, "Tracking failed! Scene Frame Step must be 1 to be able to track.")
+            return {'CANCELLED'}
+
+        self._window = context.window
+        self._area = area
+        self._begin_time = time.time()
+        self._gen = self._tracking_generator(context)
+
+        wm = context.window_manager
+        self._timer = wm.event_timer_add(0.005, window=self._window)
+        wm.modal_handler_add(self)
+        if self._window is not None:
+            self._window.cursor_set('WAIT')
+        return {'RUNNING_MODAL'}
+
+    def _tracking_generator(self, context):
+        track_threshold = 50
 
         def set_frame(frame):
             frame = int(math.ceil(frame))
@@ -445,23 +576,6 @@ class Runtracking(bpy.types.Operator):
             for space in area.spaces:
                 if space.type == 'CLIP_EDITOR':
                     space.clip_user.frame_current = frame
-
-        def refresh_screen():
-            if scene.at_progress > 0:
-                time_elapsed = time.time() - begin_time
-                remaining_time = (time_elapsed / scene.at_progress) * (100 - scene.at_progress)
-            else:
-                remaining_time = 0
-            mins, secs = divmod(int(remaining_time), 60)
-            scene.at_remainingtime = f"Time Remaining: {mins:02d}:{secs:02d}"
-            print(f"\nAUTOTRACK PROGRESS: {round(scene.at_progress, 2)}%. {scene.at_remainingtime}")
-
-            try:
-                with context.temp_override(window=context.window, area=area):
-                    bpy.ops.wm.redraw_timer(type='DRAW_WIN_SWAP', iterations=1)
-                bpy.context.view_layer.update()
-            except Exception as e:
-                print(f"Could not refresh screen: {e}")
 
         def track_markers_sequence(backwards, start_frame, end_frame, progressincrease):
             set_frame(start_frame)
@@ -477,13 +591,11 @@ class Runtracking(bpy.types.Operator):
                     count += 1
 
                 if scene.frame_start <= count <= scene.frame_end:
-                    refresh_screen()
-                    time.sleep(0.05)
+                    yield
                     try:
                         bpy.ops.clip.track_markers(backwards=backwards, sequence=False)
                     except Exception as e:
                         print(f"Tracking for frame {count} failed: {e}")
-                    time.sleep(0.05)
                 scene.at_progress += progressincrease / computable_frames
 
         def count_alive_selected_trackers():
@@ -513,7 +625,7 @@ class Runtracking(bpy.types.Operator):
                 print("There was a problem playing the finish sound.")
 
         def scan_markers(try_out=False):
-            refresh_screen()
+            yield
             if clip.size[0] > clip.size[1]:
                 largest_side = clip.size[0]
             else:
@@ -593,7 +705,6 @@ class Runtracking(bpy.types.Operator):
             return reconstructed_count / total_tracks
 
         def refine_solve(focal, radial):
-            global refinement_solves
 
             prevprincipalpoint0 = prevprincipalpoint1 = 0
             prevradialk1 = prevradialk2 = prevradialk3 = 0
@@ -607,7 +718,7 @@ class Runtracking(bpy.types.Operator):
                 clip.tracking.camera.k2 = 0
                 clip.tracking.camera.k3 = 0
             clip.tracking.camera.focal_length = scene.option_focallength
-            refresh_screen()
+            yield
             try:
                 if context.scene.option_customizeopticalcenter:
                     prevprincipalpoint0 = clip.tracking.camera.principal_point[0]
@@ -747,7 +858,7 @@ class Runtracking(bpy.types.Operator):
                 context.scene.at_status_message = f"Performing final solves... (1/{attempts})"
 
             context.scene.at_bestsolve = f"No solve has been made yet"
-            refresh_screen()
+            yield
             errorcount = 0
             scene.at_warning = ""
             while len(keyframe_solves) < attempts and errorcount < 1000:
@@ -768,7 +879,7 @@ class Runtracking(bpy.types.Operator):
 
                     keyframe_solves.append([keyframe_a, keyframe_b, solve_error, track_reconstruction, failed_frames])
                     best_current_solve(keyframe_solves)
-                    refresh_screen()
+                    yield
 
                     if cleanupsolve:
                         if (scene.option_refinefocallength or scene.option_refinedistortion) and is_camera:
@@ -788,6 +899,8 @@ class Runtracking(bpy.types.Operator):
                 except Exception as e:
                     print(f"This solve failed. Retrying, this is retry nr. {errorcount}/1000. {e}")
                     errorcount += 1
+                    if errorcount % 5 == 0:
+                        yield
 
             if len(keyframe_solves) > 0:
                 top_amount = int(len(keyframe_solves) / 2)
@@ -800,7 +913,6 @@ class Runtracking(bpy.types.Operator):
                 allow_refine = (scene.option_refinefocallength or scene.option_refinedistortion) if is_camera else False
 
                 if ((not initialsolve) or (top_reprojection[best_solve][2]) < 1 * scale_factor) and allow_refine:
-                    global refinement_solves
                     scene.finishing_up = True
                     scene.at_progress = 90
                     refinement_solves = []
@@ -810,23 +922,23 @@ class Runtracking(bpy.types.Operator):
 
                     if scene.option_refinefocallength:
                         context.scene.at_status_message = f"Refining Solve... (1/3)"
-                        refresh_screen()
-                        refinement_solves.append(refine_solve(True, False))
+                        yield
+                        refinement_solves.append((yield from refine_solve(True, False)))
                         best_current_refine_solve(refinement_solves)
 
                     if scene.option_refinedistortion:
                         context.scene.at_status_message = f"Refining Solve... (2/3)"
-                        refresh_screen()
-                        refinement_solves.append(refine_solve(False, True))
+                        yield
+                        refinement_solves.append((yield from refine_solve(False, True)))
                         best_current_refine_solve(refinement_solves)
 
                     if scene.option_refinefocallength and scene.option_refinedistortion:
                         context.scene.at_status_message = f"Refining Solve... (3/3)"
-                        refresh_screen()
-                        refinement_solves.append(refine_solve(True, True))
+                        yield
+                        refinement_solves.append((yield from refine_solve(True, True)))
                         best_current_refine_solve(refinement_solves)
 
-                    refresh_screen()
+                    yield
 
                     if not len(refinement_solves) == 0:
                         best_solve_refine = min(range(len(refinement_solves)), key=lambda i: refinement_solves[i][0])
@@ -849,7 +961,7 @@ class Runtracking(bpy.types.Operator):
                 if scene.finishing_up:
                     scene.at_progress = 100
                     context.scene.at_status_message = f"Applying Best Solve..."
-                    refresh_screen()
+                    yield
 
                 bpy.ops.clip.solve_camera()
 
@@ -860,9 +972,10 @@ class Runtracking(bpy.types.Operator):
             else:
                 self.report({'WARNING'}, "Solving failed, no solutions were found. Try tracking with more markers.")
                 scene.at_result_message = f"Solving failed, no solutions found."
-                context.scene.at_is_running = True
                 context.scene.at_is_finished = False
-                return {'CANCELLED'}
+                context.scene.at_is_running = False
+                context.scene.at_is_solving = False
+                raise Runtracking._AutoTrackCancelled()
 
         def kill_all_markers():
             bpy.context.space_data.show_disabled = True
@@ -910,7 +1023,7 @@ class Runtracking(bpy.types.Operator):
                         track.select = False
 
         def change_filter_threshold(value, upwards, globalfilter):
-            global track_threshold
+            nonlocal track_threshold
             if upwards:
                 track_threshold += value
             else:
@@ -918,7 +1031,7 @@ class Runtracking(bpy.types.Operator):
             bpy.ops.clip.filter_tracks(track_threshold=track_threshold)
             if not globalfilter:
                 deselect_disabled_markers()
-            refresh_screen()
+            yield
 
         context.scene.at_status_message = "Setting up parameters..."
 
@@ -951,8 +1064,7 @@ class Runtracking(bpy.types.Operator):
             return {'CANCELLED'}
 
         try:
-            global begin_time
-            begin_time = time.time()
+            self._begin_time = time.time()
             total_frames = end_frame - start_frame
             clip.tracking.settings.use_tripod_solver = scene.option_tripod
 
@@ -983,8 +1095,8 @@ class Runtracking(bpy.types.Operator):
             frame = start_frame
             substep_frames = []
             context.scene.at_status_message = f"Searching Substeps... (0/{int(total_frames / scene.option_marker_frame_interval)})"
-            refresh_screen()
-            scan_markers(True)
+            yield
+            yield from scan_markers(True)
             marker_threshold = count_alive_selected_trackers()
             max_substep_length = scene.option_marker_frame_interval
 
@@ -994,6 +1106,7 @@ class Runtracking(bpy.types.Operator):
                     running_frames = 0
                     while True:
                         running_frames += 1
+                        yield
                         bpy.ops.clip.track_markers(backwards=False, sequence=False)
                         frame += 1
                         scene.at_progress += (10 / (end_frame - start_frame))
@@ -1005,8 +1118,8 @@ class Runtracking(bpy.types.Operator):
                     if not frame > end_frame:
                         kill_all_markers()
                         context.scene.at_status_message = f"Searching Substeps... ({int((frame - start_frame) / scene.option_marker_frame_interval)}/{int(total_frames / scene.option_marker_frame_interval)})"
-                        refresh_screen()
-                        scan_markers(True)
+                        yield
+                        yield from scan_markers(True)
                         try:
                             substep_frames[-1][2] = running_frames
                         except:
@@ -1026,17 +1139,17 @@ class Runtracking(bpy.types.Operator):
 
             for index, frame in enumerate(substep_frames):
                 set_frame(frame[0])
-                scan_markers()
+                yield from scan_markers()
                 markers_amount = count_alive_selected_trackers()
 
                 if markers_amount < least_amount_of_markers:
                     least_amount_of_markers = markers_amount
 
                 context.scene.at_status_message = f"Substep Forwards Tracking... ({index + 1}/{len(substep_frames)})"
-                track_markers_sequence(False, frame[0], frame[0] + max((scene.option_min_track_length // 2), frame[2]),
+                yield from track_markers_sequence(False, frame[0], frame[0] + max((scene.option_min_track_length // 2), frame[2]),
                                        20 / len(substep_frames))
                 context.scene.at_status_message = f"Substep Backwards Tracking... ({index + 1}/{len(substep_frames)})"
-                track_markers_sequence(True, frame[0], frame[0] - max((scene.option_min_track_length // 2), frame[1]),
+                yield from track_markers_sequence(True, frame[0], frame[0] - max((scene.option_min_track_length // 2), frame[1]),
                                        20 / len(substep_frames))
 
             if scene.option_tracks_prefiltering_perc >= scene.option_tracks_cleanup_perc:
@@ -1061,18 +1174,17 @@ class Runtracking(bpy.types.Operator):
             minimum_tracks = min_tracks_prefiltering
 
             if (not context.scene.option_filterpasses == "OPT1") and (enough_markers_left(minimum_tracks, True)):
-                global track_threshold
                 track_threshold = 50
                 bpy.context.space_data.show_disabled = True
                 scene.at_status_message = f"Running global filter... "
-                refresh_screen()
-                change_filter_threshold(0, False, True)
+                yield
+                yield from change_filter_threshold(0, False, True)
                 while enough_markers_left(minimum_tracks, False) and track_threshold > 15:
-                    change_filter_threshold(3, False, True)
+                    yield from change_filter_threshold(3, False, True)
 
                 if not enough_markers_left(minimum_tracks, False):
                     while not enough_markers_left(minimum_tracks, False):
-                        change_filter_threshold(1, True, True)
+                        yield from change_filter_threshold(1, True, True)
 
                 if not enough_markers_left(minimum_tracks, False):
                     print(
@@ -1081,23 +1193,23 @@ class Runtracking(bpy.types.Operator):
                     bpy.ops.clip.delete_track()
 
                 scene.at_status_message = f"Prefiltering Tracks... (0/{len(substep_frames)})"
-                refresh_screen()
+                yield
                 bpy.context.space_data.show_disabled = False
                 if enough_markers_left(minimum_tracks, True):
                     for index, frame in enumerate(substep_frames):
                         set_frame(frame[0])
                         scene.at_status_message = f"Prefiltering Tracks... ({index + 1}/{len(substep_frames)})"
                         scene.at_progress += (20 / len(substep_frames))
-                        refresh_screen()
+                        yield
 
-                        change_filter_threshold(0, False, False)
+                        yield from change_filter_threshold(0, False, False)
                         if enough_markers_left(minimum_tracks, False) and track_threshold > 15:
                             while enough_markers_left(minimum_tracks, False) and track_threshold > 15:
-                                change_filter_threshold(1, False, False)
+                                yield from change_filter_threshold(1, False, False)
 
                         if not enough_markers_left(minimum_tracks, False):
                             while not enough_markers_left(minimum_tracks, False):
-                                change_filter_threshold(1, True, False)
+                                yield from change_filter_threshold(1, True, False)
 
                         if not enough_markers_left(minimum_tracks, False):
                             print(
@@ -1108,16 +1220,16 @@ class Runtracking(bpy.types.Operator):
                     print("Not enough markers to start filtering. This should not happen and should be reported.")
             else:
                 scene.at_status_message = f"Filtering Tracks..."
-                refresh_screen()
+                yield
                 bpy.context.space_data.show_disabled = True
                 bpy.ops.clip.filter_tracks(track_threshold=20)
                 bpy.ops.clip.delete_track()
                 bpy.context.space_data.show_disabled = False
-                refresh_screen()
+                yield
 
             scene.at_progress = 70
             clip.tracking.camera.focal_length = scene.option_focallength
-            refresh_screen()
+            yield
 
         except Exception as e:
             self.report({'ERROR'}, f"Tracking failed! {e}")
@@ -1136,20 +1248,20 @@ class Runtracking(bpy.types.Operator):
 
             if ((not scene.option_tripod) and (scene.option_filterpasses == 'OPT3')) and enough_markers_left(
                     minimum_tracks, True):
-                solve_camera(scene.option_solveriterations, True, True)
+                yield from solve_camera(scene.option_solveriterations, True, True)
                 if not scene.finishing_up:
                     percentile_detect = 100
                     bpy.context.space_data.show_disabled = True
                     bpy.ops.clip.select_all(action='DESELECT')
                     bpy.ops.clip.clean_tracks(frames=0, error=obtain_percentile_of_trackers(percentile_detect),
                                               action='SELECT')
-                    refresh_screen()
+                    yield
                     while enough_markers_left(minimum_tracks, False) and percentile_detect > 80:
                         percentile_detect -= 3
                         scene.at_status_message = f"Cleaning Tracks... ({percentile_detect}th %)"
                         bpy.ops.clip.clean_tracks(frames=0, error=obtain_percentile_of_trackers(percentile_detect),
                                                   action='SELECT')
-                        refresh_screen()
+                        yield
                         if (not enough_markers_left(minimum_tracks, False)) or percentile_detect < 80:
                             percentile_detect += 1
                             break
@@ -1158,15 +1270,15 @@ class Runtracking(bpy.types.Operator):
                     bpy.ops.clip.delete_track()
                     bpy.context.space_data.show_disabled = False
 
-                    solve_camera(scene.option_solveriterations, False, True)
+                    yield from solve_camera(scene.option_solveriterations, False, True)
                 else:
                     pass
             else:
-                refresh_screen()
+                yield
                 if scene.option_tripod:
-                    solve_camera(2, False, False)
+                    yield from solve_camera(2, False, False)
                 else:
-                    solve_camera(scene.option_solveriterations, False, False)
+                    yield from solve_camera(scene.option_solveriterations, False, False)
 
                 context.scene.at_result_message = f"Finished: {round(get_solve_error(), 2)}px and {round(get_reconstructed_count(), 2) * 100}% reconstructed markers."
 
@@ -1630,7 +1742,7 @@ class UIPanel(bpy.types.Panel):
             row = box.row()
             row.alignment = 'CENTER'
             row.alert = True
-            row.label(text=f"AutoTrack v5.1.2", icon='TRACKER')
+            row.label(text=f"AutoTrack v5.5.0", icon='TRACKER')
             row = box.row()
             row.alignment = 'CENTER'
             row.label(text="Created by Siemen Lens")
@@ -1939,12 +2051,14 @@ class UIPanel(bpy.types.Panel):
                 layout.label(text=context.scene.at_remainingtime, icon="SORTTIME")
                 warningrow = layout.row()
                 warningrow.alert = True
-                warningrow.label(text="Blender may freeze. Do not touch", icon="FREEZE")
+                warningrow.label(text="Input locked. Press ESC to cancel.", icon="LOCKED")
 
 
 # Persistent timer logic to sync Annotations across multiple tracking objects
 @bpy.app.handlers.persistent
 def sync_annotations():
+    if any(getattr(s, "at_is_running", False) for s in bpy.data.scenes):
+        return 0.5
     # 1. Background task to automatically register CollectionProperty object mappings without UI drawing context conflicts
     for scene in bpy.data.scenes:
         for clip in bpy.data.movieclips:
